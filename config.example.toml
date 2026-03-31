@@ -1,0 +1,15 @@
+root_dir = '~/mirrors'
+log_level = 'INFO' # INFO | WARN | ERROR
+prune = true
+
+[[sources]]
+target = 'octocat' # user or org
+# token = 'ghp_...'
+
+[[sources]]
+target = 'github' # org
+# token = 'ghp_...'
+
+[[sources]]
+target = 'torvalds/linux' # specific repo
+# token = 'ghp_...'
