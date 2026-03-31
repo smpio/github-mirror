@@ -19,6 +19,7 @@ Each source may have its own Personal Access Token to access private repositorie
 - Writes logs to `stderr` with configurable level:
   - `INFO`, `WARN`, `ERROR`
 - Supports configurable prune behavior on fetch.
+- Supports configurable fork filtering (`ignore_forks`).
 - Redacts credentials in logged git commands.
 
 ## Requirements
@@ -37,6 +38,7 @@ Example:
 root_dir = '~/mirrors'
 log_level = 'INFO' # INFO | WARN | ERROR
 prune = true
+ignore_forks = true
 
 [[sources]]
 target = 'octocat' # user or org
@@ -80,4 +82,7 @@ docker run --rm \
 
 - If `prune = true`, fetch uses `--prune`.
 - If `prune = false`, fetch does not remove stale refs.
+- If `ignore_forks = true`, fork repositories are skipped.
+- If `ignore_forks = false`, forks are mirrored too.
 - Tokens are used for API and git remote access when provided.
+- Logged git commands are sanitized to avoid leaking token values.

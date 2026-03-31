@@ -1,6 +1,7 @@
 root_dir = '~/mirrors'
 log_level = 'INFO' # INFO | WARN | ERROR
 prune = true
+ignore_forks = true
 
 [[sources]]
 target = 'octocat' # user or org

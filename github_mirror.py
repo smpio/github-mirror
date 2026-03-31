@@ -122,7 +122,9 @@ def parse_next_link(link_header: str) -> Optional[str]:
     return None
 
 
-def list_owner_repos(owner: str, token: Optional[str]) -> List[Tuple[str, str, str]]:
+def list_owner_repos(
+    owner: str, token: Optional[str], ignore_forks: bool
+) -> List[Tuple[str, str, str]]:
     repos: List[Tuple[str, str, str]] = []
 
     owner_type = detect_owner_type(owner, token)
@@ -139,6 +141,9 @@ def list_owner_repos(owner: str, token: Optional[str]) -> List[Tuple[str, str, s
             clone_url = repo.get('clone_url')
             repo_name = repo.get('name')
             owner_name = repo.get('owner', {}).get('login')
+            is_fork = repo.get('fork')
+            if ignore_forks and is_fork is True:
+                continue
             if all(isinstance(v, str) for v in [full_name, clone_url, repo_name, owner_name]):
                 repos.append((owner_name, repo_name, clone_url))
 
@@ -169,7 +174,7 @@ def detect_owner_type(owner: str, token: Optional[str]) -> str:
     return 'user'
 
 
-def get_repo(owner: str, repo: str, token: Optional[str]) -> Tuple[str, str, str]:
+def get_repo(owner: str, repo: str, token: Optional[str]) -> Tuple[str, str, str, bool]:
     url = f'https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}'
     req = urllib.request.Request(url)
     req.add_header('Accept', 'application/vnd.github+json')
@@ -190,9 +195,12 @@ def get_repo(owner: str, repo: str, token: Optional[str]) -> Tuple[str, str, str
     clone_url = data.get('clone_url')
     owner_name = data.get('owner', {}).get('login')
     repo_name = data.get('name')
+    is_fork = data.get('fork')
     if not all(isinstance(v, str) for v in [clone_url, owner_name, repo_name]):
         raise RuntimeError(f'Unexpected repo payload for {owner}/{repo}')
-    return owner_name, repo_name, clone_url
+    if not isinstance(is_fork, bool):
+        raise RuntimeError(f'Unexpected repo payload for {owner}/{repo}: missing fork flag')
+    return owner_name, repo_name, clone_url, is_fork
 
 
 def auth_url(clone_url: str, token: Optional[str]) -> str:
@@ -254,15 +262,19 @@ def sync_bare_repo(
     run_git(fetch_cmd)
 
 
-def collect_repos(targets: Iterable[Target]) -> Dict[Tuple[str, str], Tuple[str, Optional[str]]]:
+def collect_repos(
+    targets: Iterable[Target], ignore_forks: bool
+) -> Dict[Tuple[str, str], Tuple[str, Optional[str]]]:
     repos: Dict[Tuple[str, str], Tuple[str, Optional[str]]] = {}
     for target in targets:
         if target.kind == 'repo' and target.repo:
-            owner, repo, clone_url = get_repo(target.owner, target.repo, target.token)
+            owner, repo, clone_url, is_fork = get_repo(target.owner, target.repo, target.token)
+            if ignore_forks and is_fork:
+                continue
             repos[(owner, repo)] = (clone_url, target.token)
             continue
 
-        owner_repos = list_owner_repos(target.owner, target.token)
+        owner_repos = list_owner_repos(target.owner, target.token, ignore_forks)
         for owner, repo, clone_url in owner_repos:
             key = (owner, repo)
             if key not in repos or target.token:
@@ -291,13 +303,17 @@ def main() -> int:
     if not isinstance(prune, bool):
         raise ValueError('Config field prune must be boolean')
 
+    ignore_forks = config.get('ignore_forks', True)
+    if not isinstance(ignore_forks, bool):
+        raise ValueError('Config field ignore_forks must be boolean')
+
     root_dir = Path(root_dir_raw).expanduser().resolve()
     root_dir.mkdir(parents=True, exist_ok=True)
 
     targets = parse_targets(config)
     logging.info('Parsed %d source targets', len(targets))
 
-    repos = collect_repos(targets)
+    repos = collect_repos(targets, ignore_forks)
     logging.info('Resolved %d repositories to sync', len(repos))
 
     failed: Set[str] = set()
