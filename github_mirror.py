@@ -1,15 +1,22 @@
 #!/usr/bin/env python
 import argparse
+import base64
 import json
 import logging
+import os
+import signal
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+HTTP_TIMEOUT = 30
+GIT_TIMEOUT = 15 * 60
 
 try:
     import tomllib
@@ -94,7 +101,7 @@ def github_request(url: str, token: Optional[str]) -> Tuple[List[dict], Optional
         req.add_header('Authorization', f'Bearer {token}')
 
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
             body = resp.read()
             links = resp.headers.get('Link', '')
     except urllib.error.HTTPError as exc:
@@ -160,7 +167,7 @@ def detect_owner_type(owner: str, token: Optional[str]) -> str:
         req.add_header('Authorization', f'Bearer {token}')
 
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
             data = json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         payload = exc.read().decode('utf-8', errors='replace')
@@ -184,7 +191,7 @@ def get_repo(owner: str, repo: str, token: Optional[str]) -> Tuple[str, str, str
         req.add_header('Authorization', f'Bearer {token}')
 
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
             data = json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         payload = exc.read().decode('utf-8', errors='replace')
@@ -203,39 +210,37 @@ def get_repo(owner: str, repo: str, token: Optional[str]) -> Tuple[str, str, str
     return owner_name, repo_name, clone_url, is_fork
 
 
-def auth_url(clone_url: str, token: Optional[str]) -> str:
-    if not token:
-        return clone_url
-    parsed = urllib.parse.urlparse(clone_url)
-    netloc = f'x-access-token:{urllib.parse.quote(token, safe="")}@{parsed.netloc}'
-    with_auth = parsed._replace(netloc=netloc)
-    return urllib.parse.urlunparse(with_auth)
+def run_git(
+    args: List[str], *, token: Optional[str] = None, capture_output: bool = False
+) -> str:
+    env = os.environ.copy()
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    if token:
+        # Pass credentials only to Git's HTTPS transport for this command.
+        index = int(env.get('GIT_CONFIG_COUNT', '0'))
+        auth = base64.b64encode(f'x-access-token:{token}'.encode()).decode('ascii')
+        env[f'GIT_CONFIG_KEY_{index}'] = 'http.https://github.com/.extraHeader'
+        env[f'GIT_CONFIG_VALUE_{index}'] = f'Authorization: Basic {auth}'
+        env['GIT_CONFIG_COUNT'] = str(index + 1)
 
-
-def redact_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
-    if not parsed.scheme or not parsed.netloc or '@' not in parsed.netloc:
-        return url
-    host = parsed.netloc.split('@', 1)[1]
-    safe = parsed._replace(netloc=f'***:***@{host}')
-    return urllib.parse.urlunparse(safe)
-
-
-def sanitize_git_args(args: List[str]) -> List[str]:
-    sanitized: List[str] = []
-    for arg in args:
-        if arg.startswith('http://') or arg.startswith('https://'):
-            sanitized.append(redact_url(arg))
-        else:
-            sanitized.append(arg)
-    return sanitized
-
-
-def run_git(args: List[str], cwd: Optional[Path] = None) -> None:
-    logging.info('Running: %s', ' '.join(sanitize_git_args(args)))
-    completed = subprocess.run(args, cwd=str(cwd) if cwd else None, check=False)
-    if completed.returncode != 0:
-        raise RuntimeError(f'Git command failed ({completed.returncode}): {" ".join(args)}')
+    command = ' '.join(args)
+    logging.info('Running: %s', command)
+    with subprocess.Popen(
+        args, env=env, stdout=subprocess.PIPE if capture_output else None,
+        text=True, start_new_session=True,
+    ) as process:
+        try:
+            stdout, _ = process.communicate(timeout=GIT_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise RuntimeError(f'Git timed out after {GIT_TIMEOUT}s: {command}') from exc
+        if process.returncode:
+            raise RuntimeError(f'Git command failed ({process.returncode}): {command}')
+    return stdout or ''
 
 
 def sync_bare_repo(
@@ -245,21 +250,35 @@ def sync_bare_repo(
     repo_parent = repo_dir.parent
     repo_parent.mkdir(parents=True, exist_ok=True)
 
-    remote_url = auth_url(clone_url, token)
     if not repo_dir.exists():
-        logging.info('Cloning bare repo: %s/%s', owner, repo)
-        run_git(['git', 'clone', '--bare', '--origin', 'origin', remote_url, str(repo_dir)])
+        logging.info('Cloning mirror: %s/%s', owner, repo)
+        with tempfile.TemporaryDirectory(prefix='.mirror-', dir=repo_parent) as temp_dir:
+            staged_repo = Path(temp_dir) / 'repo.git'
+            run_git(['git', 'clone', '--mirror', '--origin', 'origin', clone_url, str(staged_repo)],
+                    token=token)
+            staged_repo.rename(repo_dir)
         return
 
     if not (repo_dir / 'HEAD').exists():
         raise RuntimeError(f'Path exists but is not bare git repo: {repo_dir}')
 
-    logging.info('Fetching bare repo: %s/%s', owner, repo)
-    run_git(['git', '-C', str(repo_dir), 'remote', 'set-url', 'origin', remote_url])
-    fetch_cmd = ['git', '-C', str(repo_dir), 'fetch', '--tags', 'origin', '+refs/*:refs/*']
-    if prune:
-        fetch_cmd.insert(4, '--prune')
-    run_git(fetch_cmd)
+    logging.info('Fetching mirror: %s/%s', owner, repo)
+    git = ['git', '-C', str(repo_dir)]
+    # Replace any credential-bearing origin left by an older version.
+    run_git([*git, 'remote', 'set-url', 'origin', clone_url])
+    prune_flag = '--prune' if prune else '--no-prune'
+    run_git([*git, 'fetch', '--atomic', '--tags', prune_flag, 'origin', '+refs/*:refs/*'],
+            token=token)
+
+    remote_head = run_git([*git, 'ls-remote', '--symref', 'origin', 'HEAD'],
+                          token=token, capture_output=True)
+    for line in remote_head.splitlines():
+        target, separator, name = line.partition('\t')
+        if separator and name == 'HEAD' and target.startswith('ref: refs/heads/'):
+            ref = target.removeprefix('ref: ')
+            run_git([*git, 'show-ref', '--verify', '--quiet', ref])
+            run_git([*git, 'symbolic-ref', 'HEAD', ref])
+            break
 
 
 def collect_repos(

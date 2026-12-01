@@ -20,7 +20,7 @@ Each source may have its own Personal Access Token to access private repositorie
   - `INFO`, `WARN`, `ERROR`
 - Supports configurable prune behavior on fetch.
 - Supports configurable fork filtering (`ignore_forks`).
-- Redacts credentials in logged git commands.
+- Supplies credentials to Git over HTTPS without storing them in the mirror URL.
 
 ## Requirements
 
@@ -83,6 +83,7 @@ docker run --rm \
 - If `prune = true`, fetch uses `--prune`.
 - If `prune = false`, fetch does not remove stale refs.
 - If `ignore_forks = true`, fork repositories are skipped.
+- GitHub API calls use a 30-second socket timeout. Git commands have a 15-minute timeout.
 - If `ignore_forks = false`, forks are mirrored too.
 - Tokens are used for API and git remote access when provided.
 - Logged git commands are sanitized to avoid leaking token values.
